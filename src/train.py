@@ -25,7 +25,7 @@ from torch.utils.data import DataLoader   # batches the tiles
 
 from dataset import (            # our own Step 3 code
     INPUT_ROOT, OUT_DIR, find_pairs, load_class_dict, agriculture_rgb,
-    split_pairs, build_tiles, DeepGlobeTiles,
+    split_pairs, build_tiles, build_cache, DeepGlobeTiles, MemmapTiles,
 )
 from model import UNetSmall
 from losses import build_loss       # cross-entropy, Dice, or both (Step 7)
@@ -105,17 +105,23 @@ def main() -> None:
     pairs = find_pairs(INPUT_ROOT)
     agri = agriculture_rgb(load_class_dict(INPUT_ROOT))
     splits = split_pairs(pairs, seed)
-    train_tiles = build_tiles(splits["train"], agri, limit=n_train)
-    val_tiles = build_tiles(splits["val"], agri, limit=VAL_IMAGES)
-    print(f"tiles: train {len(train_tiles)} | val {len(val_tiles)}")
 
-    use_aug = len(sys.argv) > 2 and sys.argv[2].endswith("_aug")   # 'ce_aug' -> augment
-    train_ds = DeepGlobeTiles(train_tiles)        # plain tiles
-    if use_aug:                                   # random flips/rot90 on TRAIN tiles only
+    use_lazy = len(sys.argv) > 5 and sys.argv[5] == "lazy"   # tiles on disk, not in RAM
+    if use_lazy:
+        tr_img, tr_msk = build_cache(splits["train"], agri, "train", n_train)
+        va_img, va_msk = build_cache(splits["val"], agri, "val", VAL_IMAGES)
+        train_ds = MemmapTiles(tr_img, tr_msk)
+        val_ds = MemmapTiles(va_img, va_msk)
+    else:
+        train_ds = DeepGlobeTiles(build_tiles(splits["train"], agri, limit=n_train))
+        val_ds = DeepGlobeTiles(build_tiles(splits["val"], agri, limit=VAL_IMAGES))
+    print(f"tiles: train {len(train_ds)} | val {len(val_ds)} | lazy: {use_lazy}")
+
+    if len(sys.argv) > 2 and sys.argv[2].endswith("_aug"):   # random flips/rot90, train only
         train_ds = AugDataset(train_ds, seed=seed)
     train_loader = DataLoader(train_ds, batch_size=BATCH, shuffle=True,
                               num_workers=NUM_WORKERS, pin_memory=True, drop_last=True)
-    val_loader = DataLoader(DeepGlobeTiles(val_tiles), batch_size=BATCH, shuffle=False,
+    val_loader = DataLoader(val_ds, batch_size=BATCH, shuffle=False,
                             num_workers=NUM_WORKERS, pin_memory=True)
     # shuffle=True: new tile order each epoch. pin_memory: faster CPU->GPU copy.
 
@@ -128,7 +134,7 @@ def main() -> None:
     scaler = torch.amp.GradScaler("cuda", enabled=device.type == "cuda")  # AMP helper
     print(f"model: {model_name} | params {n_params:,} | lr {LR} | batch {BATCH} | epochs {EPOCHS}")
     print(f"train {n_train if n_train else 'all'} images | val {VAL_IMAGES} images | "
-          f"loss: {loss_name} | aug: {use_aug} | seed: {seed}")
+          f"loss: {loss_name} | aug: {loss_name.endswith('_aug')} | seed: {seed}")
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     history = {"epoch": [], "train_loss": [], "val_loss": [], "val_iou": [], "val_f1": []}

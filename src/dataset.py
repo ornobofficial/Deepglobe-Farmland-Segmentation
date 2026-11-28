@@ -14,6 +14,7 @@ What it does, in order:
 """
 
 import csv
+import os
 import random
 from pathlib import Path
 
@@ -28,8 +29,8 @@ from torch.utils.data import Dataset  # base class our tile dataset inherits fro
 # --------------------------------------------------------------------------- #
 # Settings (change only here)
 # --------------------------------------------------------------------------- #
-INPUT_ROOT = Path("/kaggle/input")      # where Kaggle mounts "Add data"
-OUT_DIR = Path("/kaggle/working/outputs")
+INPUT_ROOT = Path(os.environ.get("DATA_ROOT", "/kaggle/input"))   # Colab: /content/data
+OUT_DIR = Path(os.environ.get("OUT_DIR", "/kaggle/working/outputs"))
 TILE = 256                              # tile size in pixels
 SEED = 42                               # fixed seed -> same split every run
 TRAIN_FRAC, VAL_FRAC = 0.70, 0.15       # rest = test
@@ -167,18 +168,27 @@ def split_pairs(pairs: list[tuple[Path, Path]], seed: int = SEED):
 # --------------------------------------------------------------------------- #
 # 4. Tiling
 # --------------------------------------------------------------------------- #
+def load_pair(img_path: Path, mask_path: Path, agri):
+    """Read one image + colour mask -> (HxWx3 uint8 image, HxW uint8 binary mask)."""
+    img = np.asarray(Image.open(img_path).convert("RGB"))
+    msk = np.asarray(Image.open(mask_path).convert("RGB"))
+    if msk.shape[:2] != img.shape[:2]:                          # rare size mismatch
+        msk = np.asarray(
+            Image.fromarray(msk).resize((img.shape[1], img.shape[0]), Image.NEAREST)
+        )
+    return img, to_binary(msk, agri)
+
+
 def build_tiles(pairs, agri, tile: int = TILE, limit: int | None = None) -> list[dict]:
-    """Cut every image into non-overlapping tile x tile tiles. Partial edges are dropped."""
+    """Cut every image into non-overlapping tile x tile tiles. Partial edges are dropped.
+
+    Everything stays in RAM - fine for ~120 images, too big for all 562 on Colab.
+    Use build_cache() + MemmapTiles instead when RAM is tight.
+    """
     use = pairs[:limit] if limit else pairs
     tiles: list[dict] = []
     for img_path, mask_path in use:
-        img = np.asarray(Image.open(img_path).convert("RGB"))      # HxWx3 uint8
-        msk = np.asarray(Image.open(mask_path).convert("RGB"))     # colour mask
-        if msk.shape[:2] != img.shape[:2]:                          # rare size mismatch
-            msk = np.asarray(
-                Image.fromarray(msk).resize((img.shape[1], img.shape[0]), Image.NEAREST)
-            )
-        mask = to_binary(msk, agri)
+        img, mask = load_pair(img_path, mask_path, agri)
         h, w = img.shape[:2]
         for r in range(0, h - tile + 1, tile):        # stride == tile -> no overlap
             for c in range(0, w - tile + 1, tile):
@@ -190,11 +200,68 @@ def build_tiles(pairs, agri, tile: int = TILE, limit: int | None = None) -> list
     return tiles
 
 
+def _tile_count(pairs, tile: int = TILE) -> int:
+    """How many tiles the split will produce, without decoding pixels."""
+    n = 0
+    for img_path, _ in pairs:
+        with Image.open(img_path) as im:              # reads only the header
+            w, h = im.size
+        n += (h // tile) * (w // tile)
+    return n
+
+
+def build_cache(pairs, agri, split_name: str, limit: int | None = None) -> tuple[Path, Path]:
+    """Preprocess tiles ONCE into two uint8 .npy files (images, masks) and return their paths.
+
+    Written tile by tile into a memory-mapped file, so RAM stays flat. Skipped if present.
+    """
+    use = pairs[:limit] if limit else pairs
+    cache_dir = OUT_DIR / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    tag = f"{split_name}_{limit if limit else 'all'}"
+    img_path = cache_dir / f"{tag}_images.npy"
+    msk_path = cache_dir / f"{tag}_masks.npy"
+    if img_path.exists() and msk_path.exists():
+        print(f"cache hit: {tag} ({img_path.stat().st_size / 1e9:.2f} GB)")
+        return img_path, msk_path
+
+    n = _tile_count(use)
+    imgs = np.lib.format.open_memmap(img_path, mode="w+", dtype=np.uint8,
+                                     shape=(n, TILE, TILE, 3))
+    msks = np.lib.format.open_memmap(msk_path, mode="w+", dtype=np.uint8,
+                                     shape=(n, TILE, TILE))
+    i = 0
+    for img_path_in, mask_path_in in use:
+        img, mask = load_pair(img_path_in, mask_path_in, agri)
+        h, w = img.shape[:2]
+        for r in range(0, h - TILE + 1, TILE):
+            for c in range(0, w - TILE + 1, TILE):
+                imgs[i] = img[r:r + TILE, c:c + TILE]          # streamed to disk
+                msks[i] = mask[r:r + TILE, c:c + TILE]
+                i += 1
+    imgs.flush()
+    msks.flush()
+    del imgs, msks                                             # release the maps
+    print(f"cache written: {tag} | {n} tiles | "
+          f"images {img_path.stat().st_size / 1e9:.2f} GB | "
+          f"masks {msk_path.stat().st_size / 1e9:.2f} GB")
+    return img_path, msk_path
+
+
 # --------------------------------------------------------------------------- #
 # 5. PyTorch Dataset (used by Step 4's training loop)
 # --------------------------------------------------------------------------- #
+def to_tensors(image: np.ndarray, mask: np.ndarray):
+    """uint8 HxWx3 image + HxW mask -> (float CxHxW image in 0..1, int64 mask)."""
+    img = torch.from_numpy(image).permute(2, 0, 1).float() / 255.0
+    # .permute(2,0,1): HxWxC (numpy) -> CxHxW, the layout PyTorch conv layers expect
+    # .float() / 255.0: uint8 0..255 -> float 0..1
+    msk = torch.from_numpy(mask).long()   # int64 class ids, needed by CrossEntropyLoss
+    return img, msk
+
+
 class DeepGlobeTiles(Dataset):
-    """Wraps the tile list so a DataLoader can pull batches from it."""
+    """In-RAM tiles (fast, but ~200 KB per tile: only for small subsets)."""
 
     def __init__(self, tiles: list[dict]):
         self.tiles = tiles                 # list of {"image", "mask", "src"}
@@ -202,13 +269,39 @@ class DeepGlobeTiles(Dataset):
     def __len__(self) -> int:
         return len(self.tiles)             # DataLoader uses this to know the epoch size
 
-    def __getitem__(self, i: int):
+    def sample(self, i: int):
         t = self.tiles[i]
-        image = torch.from_numpy(t["image"]).permute(2, 0, 1).float() / 255.0
-        # .permute(2,0,1): HxWxC (numpy) -> CxHxW, the layout PyTorch conv layers expect
-        # .float() / 255.0: uint8 0..255 -> float 0..1
-        mask = torch.from_numpy(t["mask"]).long()   # int64 class ids, needed by CrossEntropyLoss
-        return image, mask
+        return t["image"], t["mask"]       # raw uint8 arrays, used by the augment wrapper
+
+    def to_tensors(self, image, mask):
+        return to_tensors(image, mask)
+
+    def __getitem__(self, i: int):
+        return self.to_tensors(*self.sample(i))
+
+
+class MemmapTiles(Dataset):
+    """Tiles kept on disk in .npy files, read through np.memmap - constant RAM.
+
+    Only one page of the file is resident at a time, so a 562-image run no longer
+    needs ~9 GB of RAM. Same values as DeepGlobeTiles, tile for tile.
+    """
+
+    def __init__(self, images_path: Path, masks_path: Path):
+        self.images = np.load(images_path, mmap_mode="r")   # read-only map, not loaded
+        self.masks = np.load(masks_path, mmap_mode="r")
+
+    def __len__(self) -> int:
+        return int(self.images.shape[0])
+
+    def sample(self, i: int):
+        return np.asarray(self.images[i]), np.asarray(self.masks[i])   # copy this tile only
+
+    def to_tensors(self, image, mask):
+        return to_tensors(image, mask)
+
+    def __getitem__(self, i: int):
+        return self.to_tensors(*self.sample(i))
 
 
 # --------------------------------------------------------------------------- #
