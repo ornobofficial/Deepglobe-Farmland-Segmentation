@@ -1,3 +1,4 @@
+NOTE: one JSON below mislabels its loss; trust the run name, not the "loss" field.
 ===== results_backup.txt (project: DeepGlobe farmland segmentation) =====
 Test set = 121 images, each model evaluated once. Val = 25-image subset.
 

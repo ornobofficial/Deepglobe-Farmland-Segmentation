@@ -28,3 +28,6 @@ venv/
 Thumbs.db
 .vscode/
 .idea/
+
+# personal results scratch file, not part of the repo
+results_full_data.txt

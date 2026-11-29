@@ -6,17 +6,26 @@ Kaggle GPU (Tesla T4) and PyTorch.
 
 ## Results (test split, 121 images never used for training or tuning)
 
-| model | loss | test IoU | test F1 / Dice | test accuracy |
-|---|---|---|---|---|
-| U-Net from scratch | cross-entropy | 0.7798 | 0.8763 | 0.8532 |
-| U-Net + ResNet34 encoder (ImageNet) | cross-entropy | 0.8155 | 0.8984 | 0.8796 |
-| U-Net + ResNet34 encoder | cross-entropy + Dice | 0.8140 | 0.8974 | 0.8755 |
-| U-Net + ResNet34 encoder + augmentation | cross-entropy | **0.8196** | 0.9009 | 0.8799 |
+| model | loss | train images | test IoU | test F1 / Dice | test accuracy |
+|---|---|---|---|---|---|
+| U-Net from scratch | cross-entropy | 120 | 0.7798 | 0.8763 | 0.8532 |
+| U-Net + ResNet34 encoder (ImageNet) | cross-entropy | 120 | 0.8155 | 0.8984 | 0.8796 |
+| U-Net + ResNet34 encoder | cross-entropy + Dice | 120 | 0.8140 | 0.8974 | 0.8755 |
+| U-Net + ResNet34 encoder + augmentation | cross-entropy | 120 | 0.8196 | 0.9009 | 0.8799 |
+| U-Net + ResNet34 encoder + augmentation | cross-entropy | 562 (all) | **0.8666** | 0.9285 | 0.9128 |
 
-All four runs use the same data, split, seed, batch size, learning rate and epoch count,
-so the columns are directly comparable. IoU on the farmland class is the headline metric;
+The first four runs use the same data, split, seed, batch size, learning rate and epoch count,
+so those columns are directly comparable. IoU on the farmland class is the headline metric;
 accuracy is reported only because it is conventional — with ~60% farmland pixels it flatters
 a model that predicts "farmland" everywhere.
+
+The last row is **not strictly like-for-like**: 4.7× more training images (562 vs 120), a
+memory-mapped tile loader, and one seed. Its best validation IoU was 0.7832, and it predicted
+62.5% farmland against a true 59.6%.
+
+Metric computation (`tp/fp/fn/tn`, IoU, F1, OA) is identical in every version of the evaluation
+script used for these runs; the only difference between those versions is `runs.csv`
+bookkeeping — which CSV row receives the test IoU.
 
 ## Dataset
 
@@ -88,8 +97,26 @@ data/           not committed (research licence) - see Dataset above
 !python /kaggle/working/src/evaluate.py /kaggle/working/outputs/unet_resnet34_ce_best.pth
 ```
 
-`train.py <model> <loss>` accepts `scratch|resnet34` and `ce|dice|ce_dice|ce_aug`.
+`train.py <model> <loss> <seed> <train_images|all> <lazy>` — all arguments optional:
+`scratch|resnet34`, `ce|dice|ce_dice|ce_aug`, an integer seed (default 42), a training-image
+count or `all` (default 120), and `lazy` to stream tiles from disk instead of holding them in RAM.
 `HF_HUB_DISABLE_XET=1` works around a Hugging Face download failure (HTTP 499) seen on Kaggle.
+
+### Colab / large subsets
+
+Paths come from two environment variables, so the same code runs on Kaggle and Colab:
+`DATA_ROOT` (dataset location, defaults to `/kaggle/input`) and `OUT_DIR` (outputs, defaults to
+`/kaggle/working/outputs`). With `lazy`, tiles are preprocessed once into two `uint8` `.npy`
+files under `OUT_DIR/cache/` (45,522 tiles for all 562 images ≈ 11.93 GB on disk) and read
+through `np.memmap`; peak RAM stayed at 7.39 GB, which is what made the 12 GB Colab runtime
+viable. The cache is skipped if it already exists, and you can verify the equivalence with
+`python tools/verify_lazy.py --all` (it compares memmap tiles against the in-RAM loader and
+checks that augmentation output is unchanged).
+
+```bash
+DATA_ROOT=/content/data OUT_DIR=/content/outputs \
+  python src/train.py resnet34 ce_aug 42 all lazy
+```
 
 ## Method summary
 

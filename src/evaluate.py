@@ -65,7 +65,8 @@ def parse_ckpt_name(stem: str) -> tuple[str, str, int]:
     return body, "unknown", seed
 
 
-def record_test_iou(model: str, loss: str, seed: int, val_iou: float, test_iou: float) -> None:
+def record_test_iou(model: str, loss: str, seed: int, train_images, val_iou: float,
+                    test_iou: float) -> None:
     """Write test IoU back into the runs.csv row that produced this checkpoint."""
     path = OUT_DIR / "runs.csv"
     if not path.exists():
@@ -76,6 +77,8 @@ def record_test_iou(model: str, loss: str, seed: int, val_iou: float, test_iou: 
     best_i, best_d = None, 1e9
     for i, r in enumerate(rows):
         if r["model"] == model and r["loss"] == loss and str(r.get("seed", "")) == str(seed):
+            if train_images is not None and str(r.get("train_images", "")) != str(train_images):
+                continue          # same model/loss/seed but a different data subset
             d = abs(float(r["best_val_iou"]) - val_iou)   # pick the run with this val IoU
             if d < best_d:
                 best_i, best_d = i, d
@@ -87,7 +90,8 @@ def record_test_iou(model: str, loss: str, seed: int, val_iou: float, test_iou: 
         w = csv.DictWriter(f, fieldnames=list(rows[0]))
         w.writeheader()
         w.writerows(rows)
-    print(f"runs.csv updated: test_iou {test_iou:.4f} for {model}/{loss} (val {val_iou:.4f})")
+    print(f"runs.csv updated: test_iou {test_iou:.4f} for {model}/{loss} seed {seed} "
+          f"train_images {train_images} (val {val_iou:.4f})")
 
 
 def build_eval_model(model_name: str):
@@ -104,7 +108,8 @@ def build_eval_model(model_name: str):
 
 def main() -> None:
     torch.manual_seed(0)                       # fixed seed -> same example tiles each run
-    print("device:", device)
+    train_images_arg = sys.argv[2] if len(sys.argv) > 2 else None   # 'all' or a number
+    print("device:", device, "| train_images filter:", train_images_arg)
 
     pairs = find_pairs(INPUT_ROOT)
     agri = agriculture_rgb(load_class_dict(INPUT_ROOT))
@@ -189,7 +194,8 @@ def main() -> None:
     (OUT_DIR / f"test_metrics_{CKPT.stem}.json").write_text(json.dumps(metrics, indent=2))
     print("metrics ->", OUT_DIR / f"test_metrics_{CKPT.stem}.json")
 
-    record_test_iou(ckpt_model, ckpt_loss, ckpt_seed, float(ckpt["val_iou"]), iou)  # fill runs.csv
+    record_test_iou(ckpt_model, ckpt_loss, ckpt_seed, train_images_arg,
+                    float(ckpt["val_iou"]), iou)   # fill the right runs.csv row
 
     if iou < 0.5:
         print(">>> WARNING: test IoU below 0.5 - do not tune on test, report as is.")
