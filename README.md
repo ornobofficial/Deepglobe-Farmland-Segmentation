@@ -15,9 +15,8 @@ Kaggle GPU (Tesla T4) and PyTorch.
 | U-Net + ResNet34 encoder + augmentation | cross-entropy | 562 (all) | **0.8666** | 0.9285 | 0.9128 |
 
 The first four runs use the same data, split, seed, batch size, learning rate and epoch count,
-so those columns are directly comparable. IoU on the farmland class is the headline metric;
-accuracy is reported only because it is conventional — with ~60% farmland pixels it flatters
-a model that predicts "farmland" everywhere.
+so those columns are directly comparable. IoU is the headline metric because it ignores true
+negatives; accuracy is reported for completeness.
 
 The last row is **not strictly like-for-like**: 4.7× more training images (562 vs 120), a
 memory-mapped tile loader, and one seed. Its best validation IoU was 0.7832, and it predicted
@@ -94,7 +93,7 @@ data/           not committed (research licence) - see Dataset above
 !HF_HUB_DISABLE_XET=1 python /kaggle/working/src/train.py resnet34 ce_aug
 
 # test evaluation (once, after training)
-!python /kaggle/working/src/evaluate.py /kaggle/working/outputs/unet_resnet34_ce_best.pth
+!python /kaggle/working/src/evaluate.py /kaggle/working/outputs/unet_resnet34_ce_s42_best.pth
 ```
 
 `train.py <model> <loss> <seed> <train_images|all> <lazy>` — all arguments optional:
@@ -108,8 +107,8 @@ Paths come from two environment variables, so the same code runs on Kaggle and C
 `DATA_ROOT` (dataset location, defaults to `/kaggle/input`) and `OUT_DIR` (outputs, defaults to
 `/kaggle/working/outputs`). With `lazy`, tiles are preprocessed once into two `uint8` `.npy`
 files under `OUT_DIR/cache/` (45,522 tiles for all 562 images ≈ 11.93 GB on disk) and read
-through `np.memmap`; peak RAM stayed at 7.39 GB, which is what made the 12 GB Colab runtime
-viable. The cache is skipped if it already exists, and you can verify the equivalence with
+through `np.memmap`; peak RSS 7.39 GB in a full pass over the tiles
+(`tools/verify_lazy.py`), which is what made the 12 GB Colab runtime viable. The cache is skipped if it already exists, and you can verify the equivalence with
 `python tools/verify_lazy.py --all` (it compares memmap tiles against the in-RAM loader and
 checks that augmentation output is unchanged).
 
